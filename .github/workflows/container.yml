@@ -1,0 +1,204 @@
+# Builds the rustdesk-api container image (API only, see ./Dockerfile) for
+# linux/amd64 and linux/arm64 and pushes it to the GitHub Container Registry
+# as ghcr.io/<owner>/<repo>.
+#
+# Runs on version tags (v1.2.3 -> :1.2.3, :1.2, :latest) and on demand from
+# the Actions tab (-> :<branch>, :sha-<short sha>).
+#
+# Each architecture is built natively on its own runner (no QEMU), pushed by
+# digest, then the digests are joined into one multi-arch manifest.
+
+name: Container image
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      web_ref:
+        description: 'Branch, tag or commit of lejianwen/rustdesk-api-web to bundle as the admin UI'
+        required: false
+        default: 'master'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  WEB_REPO: lejianwen/rustdesk-api-web
+  WEB_REF: ${{ github.event.inputs.web_ref || 'master' }}
+  SWAG_VERSION: v1.16.3 # keep in step with github.com/swaggo/swag in go.mod
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: amd64, platform: linux/amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, platform: linux/arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - name: Image name
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Checkout admin UI
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.WEB_REPO }}
+          ref: ${{ env.WEB_REF }}
+          path: rustdesk-api-web
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: rustdesk-api-web/package-lock.json
+
+      - name: Build admin UI
+        working-directory: rustdesk-api-web
+        run: |
+          npm ci
+          npm run build
+          mkdir -p ../resources/admin
+          cp -a dist/. ../resources/admin/
+
+      - name: Write version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${GITHUB_REF_NAME}-${GITHUB_SHA::7}"
+          fi
+          echo "$VERSION" > resources/version
+          echo "Version: $VERSION"
+
+      - name: Generate swagger docs
+        run: |
+          go install github.com/swaggo/swag/cmd/swag@${SWAG_VERSION}
+          swag init -g cmd/apimain.go --output docs/api --instanceName api --exclude http/controller/admin
+          swag init -g cmd/apimain.go --output docs/admin --instanceName admin --exclude http/controller/api
+
+      - name: Build static binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          CC=musl-gcc CGO_ENABLED=1 CGO_LDFLAGS="-static" \
+            go build -trimpath -ldflags "-s -w" -o "${{ matrix.arch }}/release/apimain" ./cmd/apimain.go
+          file "${{ matrix.arch }}/release/apimain"
+
+      - name: Assemble release directory
+        run: |
+          R="${{ matrix.arch }}/release"
+          cp -a resources docs conf "$R/"
+          mkdir -p "$R/data" "$R/runtime"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BUILDARCH=${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish multi-arch manifest
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Image name
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=branch
+            type=sha
+
+      - name: Create manifest list and push
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Inspect image
+        run: docker buildx imagetools inspect "${IMAGE}:${{ steps.meta.outputs.version }}"
